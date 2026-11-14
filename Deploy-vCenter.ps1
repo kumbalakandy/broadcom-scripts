@@ -24,11 +24,16 @@
 .EXAMPLE
     .\Deploy-vCenter.ps1                 # full install
     .\Deploy-vCenter.ps1 -PrecheckOnly   # validate only, no deployment
+    .\Deploy-vCenter.ps1 -DeploymentSize medium   # overrides DeploymentSize in the config
 #>
 
 [CmdletBinding()]
 param(
-    [switch]$PrecheckOnly
+    [switch]$PrecheckOnly,
+
+    # Overrides $Config.DeploymentSize when given
+    [ValidateSet('tiny','small','medium','large','xlarge')]
+    [string]$DeploymentSize
 )
 
 #region ===================== CONFIGURATION - EDIT THIS SECTION =====================
@@ -66,6 +71,11 @@ $Config = @{
 }
 
 #endregion ===========================================================================
+
+if ($PSBoundParameters.ContainsKey('DeploymentSize')) {
+    $Config.DeploymentSize = $DeploymentSize
+}
+Write-Host "Deployment size: $($Config.DeploymentSize)" -ForegroundColor Cyan
 
 $ErrorActionPreference = "Stop"
 
