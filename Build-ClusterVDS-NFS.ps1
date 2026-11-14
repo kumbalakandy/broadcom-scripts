@@ -41,7 +41,7 @@ $Config = @{
     vCenterUser   = "administrator@vsphere.local"
 
     # --- Datacenter / Cluster ---
-    Datacenter    = "site-a-dc01"
+    Datacenter    = "site-a-01"
     Cluster       = "site-a-cl01"
     EnableDRS     = $true
     DRSLevel      = "FullyAutomated"      # Manual | PartiallyAutomated | FullyAutomated
@@ -93,7 +93,7 @@ $Config = @{
     NfsVmkIPs = @{
         "site-a-esx-01.arkvcfimp.kodevirtual.com" = "172.21.17.11"
         "site-a-esx-02.arkvcfimp.kodevirtual.com" = "172.21.17.12"
-        "site-a-esx-03.arkvcfimp.kodevirtual.com" = "172.21.17.13"   # Duplicate host key in the source values - confirm the host name
+        "site-a-esx-03.arkvcfimp.kodevirtual.com" = "172.21.17.13"  
     }
 
     # --- NFS datastore ---
@@ -256,4 +256,166 @@ try {
             if (-not (Get-VDSwitch -VMHost $vmh | Where-Object Name -eq $vds.Name)) {
                 Add-VDSwitchVMHost -VDSwitch $vds -VMHost $vmh -Confirm:$false
                 Write-Ok "Joined $($vds.Name)"
-            } else { Write-Skip "Already a member of
+            } else { Write-Skip "Already a member of $($vds.Name)" }
+
+            # Physical NICs still to migrate (not yet on this vDS)
+            $pnics = foreach ($n in $s.PhysicalNics) {
+                $p = Get-VMHostNetworkAdapter -VMHost $vmh -Physical -Name $n -ErrorAction SilentlyContinue
+                if (-not $p) { Write-Warn2 "$n not found on $($vmh.Name) - skipped"; continue }
+                $onVds = Get-VDSwitch -VMHost $vmh | Where-Object Name -eq $vds.Name |
+                         Get-VMHostNetworkAdapter -VMHost $vmh -Physical -ErrorAction SilentlyContinue |
+                         Where-Object Name -eq $n
+                if ($onVds) { Write-Skip "$n already on $($vds.Name)" } else { $p }
+            }
+            $pnics = @($pnics)
+
+            # VMkernel adapters that should land on THIS vDS
+            $vmkList = @(); $vmkPgs = @()
+            foreach ($entry in $Config.VmkMigration.GetEnumerator()) {
+                if ($s.PortGroups.Name -notcontains $entry.Value) { continue }
+                $vmk = Get-VMHostNetworkAdapter -VMHost $vmh -VMKernel -Name $entry.Key -ErrorAction SilentlyContinue
+                if (-not $vmk) { Write-Warn2 "$($entry.Key) not found on $($vmh.Name)"; continue }
+                if ($vmk.PortGroupName -eq $entry.Value) { Write-Skip "$($entry.Key) already on $($entry.Value)"; continue }
+                $vmkList += $vmk
+                $vmkPgs  += Get-VDPortgroup -VDSwitch $vds -Name $entry.Value
+            }
+
+            if ($pnics.Count -eq 0 -and $vmkList.Count -eq 0) { continue }
+
+            if ($vmkList.Count -gt 0) {
+                if ($pnics.Count -eq 0) {
+                    # Uplinks already moved - migrate vmks only
+                    for ($i = 0; $i -lt $vmkList.Count; $i++) {
+                        Set-VMHostNetworkAdapter -VirtualNic $vmkList[$i] -PortGroup $vmkPgs[$i] -Confirm:$false | Out-Null
+                        Write-Ok "Migrated $($vmkList[$i].Name) -> $($vmkPgs[$i].Name)"
+                    }
+                } else {
+                    # Phase 1: move all but the first uplink (keeps vSS connectivity on the first)
+                    $first = $pnics[0]
+                    $rest  = @($pnics | Select-Object -Skip 1)
+                    if ($rest.Count -gt 0) {
+                        Add-VDSwitchPhysicalNetworkAdapter -DistributedSwitch $vds -VMHostPhysicalNic $rest -Confirm:$false
+                        Write-Ok "Moved $($rest.Name -join ', ') to $($vds.Name)"
+                    }
+                    # Phase 2: move the last uplink together with the VMkernel adapters (atomic)
+                    Add-VDSwitchPhysicalNetworkAdapter -DistributedSwitch $vds -VMHostPhysicalNic $first `
+                        -VMHostVirtualNic $vmkList -VirtualNicPortgroup $vmkPgs -Confirm:$false
+                    Write-Ok "Moved $($first.Name) + $($vmkList.Name -join ', ') -> $($vmkPgs.Name -join ', ')"
+                }
+            } else {
+                Add-VDSwitchPhysicalNetworkAdapter -DistributedSwitch $vds -VMHostPhysicalNic $pnics -Confirm:$false
+                Write-Ok "Moved $($pnics.Name -join ', ') to $($vds.Name)"
+            }
+        }
+
+        # Optional cleanup of the standard switch
+        if ($Config.RemoveStandardSwitch) {
+            $vss = Get-VirtualSwitch -VMHost $vmh -Standard -Name "vSwitch0" -ErrorAction SilentlyContinue
+            if ($vss) {
+                $vssVmks = Get-VMHostNetworkAdapter -VMHost $vmh -VMKernel |
+                           Where-Object { (Get-VirtualPortGroup -VirtualSwitch $vss).Name -contains $_.PortGroupName }
+                $vssVMs  = Get-VM -Location $vmh | Get-NetworkAdapter |
+                           Where-Object { (Get-VirtualPortGroup -VirtualSwitch $vss).Name -contains $_.NetworkName }
+                if (-not $vssVmks -and -not $vssVMs) {
+                    Remove-VirtualSwitch -VirtualSwitch $vss -Confirm:$false
+                    Write-Ok "Removed vSwitch0"
+                } else { Write-Warn2 "vSwitch0 still in use (VMkernel or VMs) - not removed" }
+            }
+        }
+    }
+
+    #endregion
+
+    #region ===================== 6. NFS VMKERNEL ADAPTERS =====================
+
+    Write-Step "Creating NFS VMkernel adapters on $($Config.NfsPortGroup)"
+    $nfsVds = $vdsObjects[$Config.NfsVDSwitch]
+    $nfsVmkMap = @{}
+    foreach ($vmh in $vmHosts) {
+        $ip = $Config.NfsVmkIPs[$vmh.Name]
+        $existing = Get-VMHostNetworkAdapter -VMHost $vmh -VMKernel |
+                    Where-Object { $_.PortGroupName -eq $Config.NfsPortGroup -or $_.IP -eq $ip }
+        if ($existing) {
+            Write-Skip "$($vmh.Name): $($existing.Name) already exists ($($existing.IP))"
+            $nfsVmkMap[$vmh.Name] = $existing.Name
+            continue
+        }
+        $vmk = New-VMHostNetworkAdapter -VMHost $vmh -VirtualSwitch $nfsVds -PortGroup $Config.NfsPortGroup `
+                    -IP $ip -SubnetMask $Config.NfsSubnetMask -Mtu $Config.NfsVmkMtu -Confirm:$false
+        $nfsVmkMap[$vmh.Name] = $vmk.Name
+        Write-Ok "$($vmh.Name): $($vmk.Name) = $ip / $($Config.NfsSubnetMask) (MTU $($Config.NfsVmkMtu))"
+    }
+
+    # Connectivity test to NFS server through the NFS vmk (jumbo-sized, don't fragment)
+    Write-Step "Testing NFS server reachability (vmkping)"
+    $nfsTarget  = ($Config.NfsServer -split ',')[0].Trim()
+    $pingSize   = if ($Config.NfsVmkMtu -ge 9000) { 8972 } else { 1472 }
+    foreach ($vmh in $vmHosts) {
+        try {
+            $esxcli = Get-EsxCli -VMHost $vmh -V2
+            $res = $esxcli.network.diag.ping.Invoke(@{
+                host = $nfsTarget; interface = $nfsVmkMap[$vmh.Name]; count = 3; size = $pingSize; df = $true })
+            if ($res.Summary.Recieved -gt 0 -or $res.Summary.Received -gt 0) {
+                Write-Ok "$($vmh.Name) -> $nfsTarget OK (size $pingSize, DF)"
+            } else {
+                Write-Warn2 "$($vmh.Name) -> $nfsTarget FAILED at size $pingSize. Check VLAN / MTU end to end."
+            }
+        } catch { Write-Warn2 "$($vmh.Name): ping test error - $($_.Exception.Message)" }
+    }
+
+    #endregion
+
+    #region ===================== 7. NFS DATASTORE =====================
+
+    Write-Step "Mounting NFS datastore $($Config.NfsDatastoreName)"
+    foreach ($vmh in $vmHosts) {
+        if (Get-Datastore -VMHost $vmh -Name $Config.NfsDatastoreName -ErrorAction SilentlyContinue) {
+            Write-Skip "$($vmh.Name): already mounted"; continue
+        }
+        $dsParams = @{
+            VMHost  = $vmh
+            Nfs     = $true
+            Name    = $Config.NfsDatastoreName
+            NfsHost = ($Config.NfsServer -split ',').Trim()
+            Path    = $Config.NfsExportPath
+        }
+        if ($Config.NfsVersion -eq "4.1") { $dsParams.FileSystemVersion = "4.1" }
+        if ($Config.NfsReadOnly)          { $dsParams.ReadOnly = $true }
+        New-Datastore @dsParams | Out-Null
+        Write-Ok "$($vmh.Name): mounted $($Config.NfsServer):$($Config.NfsExportPath) (NFS v$($Config.NfsVersion))"
+    }
+
+    #endregion
+
+    #region ===================== ENABLE HA =====================
+
+    if ($Config.EnableHA) {
+        Write-Step "Enabling vSphere HA"
+        $cluster = Get-Cluster -Name $Config.Cluster -Location $dc
+        if (-not $cluster.HAEnabled) {
+            Set-Cluster -Cluster $cluster -HAEnabled $true -HAAdmissionControlEnabled $true -Confirm:$false | Out-Null
+            Write-Ok "HA enabled on $($cluster.Name)"
+        } else { Write-Skip "HA already enabled" }
+    }
+
+    #endregion
+
+    #region ===================== SUMMARY =====================
+
+    Write-Step "Summary"
+    if ($hostsSkipped) { Write-Warn2 "Left untouched (already had NFS VMkernel): $($hostsSkipped -join ', ')" }
+    foreach ($vmh in $vmHosts) {
+        Write-Host "  $($vmh.Name)" -ForegroundColor White
+        Get-VMHostNetworkAdapter -VMHost $vmh -VMKernel |
+            Select-Object Name, PortGroupName, IP, SubnetMask, Mtu | Format-Table -AutoSize | Out-String | Write-Host
+    }
+    Get-Datastore -Name $Config.NfsDatastoreName |
+        Select-Object Name, Type, @{N='CapacityGB';E={[math]::Round($_.CapacityGB)}},
+                      @{N='FreeGB';E={[math]::Round($_.FreeSpaceGB)}} | Format-Table -AutoSize
+    Write-Host "Build complete." -ForegroundColor Green
+
+    #endregion
+}
+finally {
+    Disconnect-VIServer -Server $vc -Confirm:$false -ErrorAction SilentlyContinue
+}
