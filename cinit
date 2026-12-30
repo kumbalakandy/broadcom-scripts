@@ -1,0 +1,15 @@
+instance-id: prod-pay-web01
+local-hostname: prod-pay-web01
+network:
+  version: 2
+  ethernets:
+    nics:
+      match:
+        name: "e*"
+      dhcp4: false
+      dhcp6: false
+      addresses:
+        - 10.10.11.11/24
+      routes:
+        - to: default
+          via: 10.10.11.1
