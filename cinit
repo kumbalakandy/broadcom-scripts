@@ -13,3 +13,7 @@ network:
       routes:
         - to: default
           via: 10.10.11.1
+#cloud-config
+hostname: prod-pay-web01
+runcmd:
+  - [bash, -c, "cd /opt/seglab-bundle && ./install.sh prod-pay-web01 > /var/log/seglab-install.log 2>&1"]
